@@ -1,0 +1,332 @@
+# 可复用构建发布工作流 —— 唯一的工作流定义
+#
+# 放置位置：.github/workflows/reusable-build.yml
+# 不要直接在此文件里写 on: push / on: tags —— 触发器在 release.yml 里编排。
+#
+# 设计要点：
+#   1. 构建 job 只 upload-artifact，不认识 Release；只有 publish job 碰 Release。
+#   2. 所有编译逻辑在 installer/build.ps1 里，这里只装环境 + 调脚本。
+#   3. 版本号由调用方传入（prepare 阶段算好），本文件不推导版本号。
+#
+# 用不到的部分直接删：不做安卓就删 build-android 与 with_android 输入；
+# 不做 Linux 就删 matrix 里的 ubuntu 项与对应工具安装步骤。
+
+name: Reusable Build & Publish
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: 本次构建标识（Release / Nightly / DryRun），用于 artifact 命名与 Release 标题
+        required: true
+        type: string
+      version:
+        description: 版本号。正式版 MAJOR.MINOR.PATCH；nightly 用 MAJOR.MINOR.PATCH.RUN_NUMBER
+        required: true
+        type: string
+      build_args:
+        description: 透传给 build.ps1 的额外参数，如 "-R2R" / "-AOT" / "-Full -AppImage -Deb"
+        required: false
+        type: string
+        default: ''
+      with_android:
+        description: 是否构建 Android APK
+        required: false
+        type: boolean
+        default: false
+      publish:
+        description: 是否创建 GitHub Release（false 时只上传 Actions artifact）
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: publish 时标记为预发布
+        required: false
+        type: boolean
+        default: false
+      rolling_tag:
+        description: 非空则先删除该 tag 的旧 Release 和 tag，再重建（nightly 用，如 "nightly"）
+        required: false
+        type: string
+        default: ''
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+
+# 注意：可复用工作流的 permissions 不能超过调用者。
+# 调用方顶层也必须写 permissions: contents: write，否则整个调用失败。
+permissions:
+  contents: write
+
+jobs:
+  # ─────────────────────────────────────────────────────────────
+  # 桌面端：单 job + matrix 显式声明后缀，仅"装平台打包工具"一步分叉
+  # ─────────────────────────────────────────────────────────────
+  build-desktop:
+    name: 构建 ${{ matrix.suffix }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false          # 一个平台失败不影响其他平台继续构建
+      matrix:
+        include:
+          - os: windows-latest
+            suffix: windows-x64
+          - os: ubuntu-latest
+            suffix: linux-x64
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v7
+
+      # 防 matrix.suffix 与实际 runner 架构脱节（macos-latest 已迁 arm64 这类漂移，
+      # 在 windows/ubuntu 上同样可能发生）。架构不符会让产物命名说谎。
+      - name: 校验架构标注与本机一致
+        shell: bash
+        run: |
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64|amd64) arch=x64 ;;
+            aarch64|arm64) arch=arm64 ;;
+          esac
+          suffix='${{ matrix.suffix }}'
+          if [ "${suffix##*-}" != "$arch" ]; then
+            echo "::error::matrix.suffix=$suffix 与本机架构 $arch 不符，产物会命名错误"
+            exit 1
+          fi
+          echo "架构校验通过：$suffix"
+
+      # ══ .NET 项目：保留这段，Rust 项目删除 ══
+      - name: 安装 .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      # ══════════════════════════════════════
+
+      # ══ Rust 项目：保留这段，.NET 项目删除 ══
+      # - name: 安装 Rust 工具链
+      #   uses: dtolnay/rust-toolchain@stable
+      #   with:
+      #     targets: x86_64-unknown-linux-musl
+      # - name: 缓存 Rust 构建
+      #   uses: Swatinem/rust-cache@v2
+      # ══════════════════════════════════════
+
+      # ══ Kotlin / KMP / Compose Desktop 项目：保留这段，其他技术栈删除 ══
+      # - name: 安装 JDK
+      #   uses: actions/setup-java@v6
+      #   with:
+      #     distribution: 'temurin'
+      #     java-version: '21'        # 必须与项目 toolchain 一致，不一致的报错会指向很偏的地方
+      #     cache: 'gradle'
+      # - name: 修正 wrapper 执行位
+      #   shell: bash
+      #   run: chmod +x ./gradlew      # Windows 上提交的仓库经常缺执行位，缺了第一步就红
+      # - name: 缓存 Gradle
+      #   uses: actions/cache@v6
+      #   with:
+      #     path: |
+      #       ~/.gradle/caches
+      #       ~/.gradle/wrapper
+      #     # 只 hash 构建脚本与 wrapper 配置。
+      #     # 千万不要把 gradle.properties 放进 key —— 它装着版本号，每次 bump 都会让缓存全废
+      #     key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', '**/gradle-wrapper.properties') }}
+      #     restore-keys: gradle-${{ runner.os }}-
+      # ══════════════════════════════════════
+
+      - name: 安装 Windows 打包工具（WiX v5，钉版本）
+        if: runner.os == 'Windows'
+        run: dotnet tool install --global wix --version 5.0.2
+        # Rust 项目用 cargo-wix 时换成：
+        #   command -v cargo-wix || cargo install cargo-wix --locked
+        # 注意不要写 `cargo install cargo-wix || true` —— 会把真实安装失败吞掉
+        # Kotlin/Compose Desktop 项目：删掉这一步。jpackage 需要 WiX 3.x 的 light.exe/candle.exe，
+        # dotnet tool 装的是 v5，两者不通用。windows-latest 镜像自带 WiX 3.14，通常无需安装
+
+      - name: 安装 Linux 打包工具（nfpm + appimagetool，钉版本 + 校验和）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 下载的每个外部工具都要钉版本并校验 sha256，不要 curl | sh。
+          # 下面的校验和是这两个版本的真实值；换版本时必须同步换 sha256，否则这里会当场炸（这是好事）。
+          NFPM_VER=2.48.0
+          NFPM_SHA256='6d7f9a28b2f397934403950fcbba83f598b08d02edbe79a0815b3b4897341750'
+          curl -fsSL -o "$RUNNER_TEMP/nfpm.tgz" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz"
+          printf '%s  %s\n' "$NFPM_SHA256" "$RUNNER_TEMP/nfpm.tgz" | sha256sum --check --status -
+          tar -xzf "$RUNNER_TEMP/nfpm.tgz" -C "$RUNNER_TEMP" nfpm
+          sudo install -m 0755 "$RUNNER_TEMP/nfpm" /usr/local/bin/nfpm
+
+          # appimagetool 的 "latest" 是 continuous 滚动 tag，必须钉到具体版本号
+          APPIMAGETOOL_VER=1.9.1
+          APPIMAGETOOL_SHA256='e69845e21cda8d9dfb62b843b0db524aeb7e34b1f4bb7e9f09d8409b3bf8df73'
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VER}/appimagetool-x86_64.AppImage"
+          printf '%s  %s\n' "$APPIMAGETOOL_SHA256" "$RUNNER_TEMP/appimagetool" | sha256sum --check --status -
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          echo "APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
+
+      # 测试：仓库有测试项目就保留，没有就整段删掉 —— 不要留一个空跑步骤。
+      # 上面的工具链块删了哪套，这里就要换对应的那条，否则会因为没有 SDK 而失败。
+      # ══ .NET ══
+      - name: 运行测试
+        shell: pwsh
+        run: dotnet test --configuration Release --nologo
+      # ══ Rust：删掉上面两步，启用下面这个 ══
+      # - name: 运行测试
+      #   shell: pwsh
+      #   run: cargo test --release --locked
+      # ══ Kotlin：任务名随模块结构变化，先在本地 ./gradlew tasks 确认真实名字 ══
+      # - name: 格式检查
+      #   shell: bash
+      #   run: ./gradlew ktlintCheck
+      # - name: 单元测试
+      #   shell: bash
+      #   run: ./gradlew :shared:jvmTest :app:testReleaseUnitTest --max-workers=2
+
+      - name: 构建
+        shell: pwsh
+        run: >
+          ./installer/build.ps1
+          -Version '${{ inputs.version }}'
+          ${{ inputs.build_args }}
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.name }}-${{ matrix.suffix }}
+          path: installer/output/*
+          if-no-files-found: error   # 产物名拼错时这里立刻失败，是本技能的主要防线
+
+  # ─────────────────────────────────────────────────────────────
+  # 安卓端（可选）
+  # ─────────────────────────────────────────────────────────────
+  build-android:
+    name: 构建 Android
+    if: inputs.with_android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 安装 .NET SDK 与 Android workload
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet workload install android
+      # Rust + Gradle 壳的项目删掉上面两步，换成：
+      #   - uses: actions/setup-java@v6 with: { distribution: temurin, java-version: '21', cache: 'gradle' }
+      #   - run: chmod +x ./gradlew
+      #   - run: rustup target add aarch64-linux-android armv7-linux-androideabi
+      #   - run: command -v cargo-ndk || cargo install cargo-ndk --locked
+      # 纯 Kotlin/AGP 的安卓项目删掉上面两步，换成 setup-java + chmod +x ./gradlew 即可
+      # （构建命令本身仍在 build.ps1 的 -Android 分支里，不要写进 YAML）
+
+      - name: 解码签名 keystore
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          # 写到 RUNNER_TEMP，步骤结束由 runner 清理；绝不落进工作区
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+
+      - name: 构建
+        shell: pwsh
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: >
+          ./installer/build.ps1
+          -Version '${{ inputs.version }}'
+          -Android
+          ${{ inputs.build_args }}
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.name }}-android-arm64
+          path: installer/output/*.apk
+          if-no-files-found: error
+
+  # ─────────────────────────────────────────────────────────────
+  # 唯一的发布方：汇聚所有平台的产物后再发 Release
+  # 绝不在上面各构建 job 里直接 action-gh-release（多 job 并发建 Release 会互相打起来）
+  # ─────────────────────────────────────────────────────────────
+  publish:
+    name: 汇总并发布
+    needs: [build-desktop, build-android]
+    # !failure() 允许 needs 里有 skipped（with_android=false 时 build-android 就是 skipped）；
+    # 若用默认的 success()，被跳过的 job 会让 publish 一起被跳过。
+    if: inputs.publish && !cancelled() && !failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: 汇聚各平台产物
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ inputs.name }}-*
+          path: dist
+          merge-multiple: true   # 关键：拉平到 dist/，否则文件落在 dist/<artifact名>/ 下，dist/* 匹配不到
+
+      - name: 列出待发布文件
+        run: ls -lh dist
+
+      - name: 删除旧 rolling Release 与 tag
+        if: inputs.rolling_tag != ''
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const tag = '${{ inputs.rolling_tag }}';
+            const { owner, repo } = context.repo;
+
+            // Release 必须先删，否则 tag 删除后会留下悬空引用
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 });
+            for (const r of releases.filter(x => x.tag_name === tag)) {
+              core.info(`删除 Release ${r.id} (${r.name || r.tag_name})`);
+              await github.rest.repos.deleteRelease({ owner, repo, release_id: r.id });
+            }
+
+            // tag 不存在时 GitHub 返回 422（首次运行的必经路径），必须显式吞掉
+            try {
+              await github.rest.git.deleteRef({ owner, repo, ref: `tags/${tag}` });
+              core.info(`已删除 tag ${tag}`);
+            } catch (e) {
+              if (e.status === 422) core.info(`tag ${tag} 不存在，跳过`);
+              else throw e;
+            }
+
+      # 正式发布：用 GitHub 自动分类的 notes，可拿到文本再拼装（比 generate_release_notes: true 灵活）
+      - name: 生成 Release notes
+        if: inputs.rolling_tag == ''
+        id: notes
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const { data } = await github.rest.repos.generateReleaseNotes({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: context.ref.replace('refs/tags/', ''),
+            });
+            return data.body;
+          result-encoding: string
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ inputs.rolling_tag != '' && inputs.rolling_tag || github.ref_name }}
+          name: ${{ inputs.name }} · ${{ inputs.version }}
+          prerelease: ${{ inputs.prerelease }}
+          body: |
+            <!-- 人工说明放在自动 notes 之前，用户第一眼看到的是它 -->
+            下载对应平台的安装包即可，无需另外安装运行时。
+
+            ${{ steps.notes.outputs.result }}
+          files: dist/*
+          fail_on_unmatched_files: true   # 产物缺失必须当场炸，不能静默出空 Release

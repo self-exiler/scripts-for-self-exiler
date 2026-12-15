@@ -1,0 +1,73 @@
+# nfpm 打包配置 —— 一份配置同时出 deb / rpm / apk
+#
+# 放置位置：installer/nfpm.yaml
+# 用法（build.ps1 的 -Deb / -Rpm 分支里调用）：
+#   $env:VERSION = $Version   # 由 build.ps1 注入，nfpm 原生支持 ${VERSION} 展开
+#   nfpm package -f installer/nfpm.yaml -p deb -t "installer/output/<app>-linux-x64-$Version.deb"
+#
+# 字段说明见 references/linux.md。改这里之前先确认三件事：
+#   1. arch 必须是 deb 的架构名（amd64 / arm64），不是 x64/arm64 那套
+#   2. version 可以含 ~ 表达预发布排序：1.2.0~rc1 < 1.2.0
+#   3. contents 全部用绝对路径，遵循 FHS：程序进 /usr/lib/<app>，启动器进 /usr/bin
+
+name: songyue-launcher          # 包名：全小写、连字符，apt remove 时用的就是它
+arch: amd64                     # amd64 | arm64
+platform: linux
+version: ${VERSION}             # 由环境变量注入，不要写死
+section: utils
+priority: optional
+maintainer: Your Name <you@example.com>
+vendor: YourName
+homepage: https://github.com/you/songyue-launcher
+license: MIT
+
+# description 第一行是简短描述（apt search 里显示），后续是长描述
+description: |
+  跨平台启动器。
+  支持 xxx 与 yyy，无需另外安装运行时。
+
+# deb 最有价值的地方：把运行时依赖真的声明出来，让 apt 负责解决。
+# Rust musl 静态产物应当留空或只留桌面环境依赖 —— 声明 glibc 会白白破坏静态链接的价值。
+# .NET self-contained 注意 libicu（除非启用 InvariantGlobalization）与 libssl。
+depends:
+  - libicu76
+  - libssl3
+
+# 冲突/替代（可选）。包名变更时用它平滑过渡，避免出现两份并存的程序
+# conflicts:
+#   - old-package-name
+# replaces:
+#   - old-package-name
+# provides:
+#   - old-package-name
+
+contents:
+  # ── 程序与资源：整目录进 /usr/lib/<app> ──
+  - src: installer/publish/linux-x64/**
+    dst: /usr/lib/songyue-launcher
+  # ── 启动器：可执行权限必须是 0755，否则装完点了没反应 ──
+  - src: installer/linux/songyue-launcher
+    dst: /usr/bin/songyue-launcher
+    file_info:
+      mode: 0755
+  # ── 桌面入口 ──
+  - src: installer/linux/songyue-launcher.desktop
+    dst: /usr/share/applications/songyue-launcher.desktop
+    file_info:
+      mode: 0644
+  # ── 图标：路径里的 512x512 必须与实际尺寸一致，尺寸目录错了桌面环境就不显示 ──
+  - src: assets/icon-512.png
+    dst: /usr/share/icons/hicolor/512x512/apps/songyue-launcher.png
+    file_info:
+      mode: 0644
+  # ── 许可证（Debian 政策要求，可选但建议）──
+  - src: LICENSE
+    dst: /usr/share/doc/songyue-launcher/copyright
+    file_info:
+      mode: 0644
+
+# 安装/卸载钩子。路径相对于本配置文件所在目录的上级（installer/）还是仓库根，
+# 取决于 nfpm 的调用位置 —— build.ps1 里统一从仓库根调用，所以这里写 installer/ 前缀。
+scripts:
+  postinstall: installer/linux/postinst
+  preremove: installer/linux/prerm

@@ -1,0 +1,137 @@
+# 发布触发器 —— 只做编排，不含任何构建或发布逻辑
+#
+# 放置位置：.github/workflows/release.yml
+#
+# 三个入口共用一个构建定义（reusable-build.yml），靠 if + with 区分：
+#   推 v* tag        → Release      正式发布
+#   手动 dispatch    → DryRun       只出 Actions 产物，验证管线（不建 Release）
+#   手动 + nightly   → Nightly      滚动预发布（替换 nightly tag 上的旧 Release）
+#
+# 顶层 permissions 必须写：可复用工作流声明的 permissions 不能超过调用者。
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    # 想让分支 push 也自动出 nightly，取消下面这行的注释即可（只改这一处，
+    # nightly job 的 if 已经同时覆盖 dispatch 与 push 两种来源）。
+    # 注意：不要新增第二个 push: 键 —— 重复键会让 tags 过滤被静默覆盖。
+    # branches: [master]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号，不带 v 前缀（如 1.2.0）。留空则取源码当前版本'
+        required: false
+        type: string
+      nightly:
+        description: '构建 nightly 滚动预发布（会替换 nightly tag 上的旧 Release）'
+        required: false
+        type: boolean
+        default: false
+      build_args:
+        description: '透传给 build.ps1 的额外参数，如 -R2R 或 -Full'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+# 发布流程不能取消：中断正在上传附件的 Release 会留下损坏的 Release
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 版本号在这里算一次，往下传给所有构建 job。
+  # 不要在各个构建 job 里各自从 github.ref 推导 —— 一改规则就会各处不一致。
+  prepare:
+    name: 准备版本号
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 计算版本号
+        id: ver
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          NIGHTLY: ${{ inputs.nightly }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if ($env:NIGHTLY -eq 'true') {
+            # nightly 必须四段：MAJOR.MINOR.PATCH.RUN_NUMBER
+            # 基数取源码里的版本（当前开发中的下一个版本），保证 1.2.0.37 > 1.2.0。
+            # 版本号相同会导致 MSI 拒绝安装或并排双装 —— 见 references/versioning.md
+            $base = (./installer/bump.ps1 -PrintVersion).Trim()
+            $v = "$base.$env:GITHUB_RUN_NUMBER"
+          } elseif ($env:INPUT_VERSION) {
+            $v = $env:INPUT_VERSION -replace '^v', ''
+          } elseif ($env:REF_TYPE -eq 'tag') {
+            $v = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            # 手动 dispatch 且未给版本：用源码当前版本，便于验证管线
+            $v = (./installer/bump.ps1 -PrintVersion).Trim()
+          }
+
+          if ($v -notmatch '^\d+(\.\d+){1,3}(-[0-9A-Za-z.]+)?$') {
+            throw "版本号格式非法：'$v'（应为 1.2.0 / 1.2.0-rc.1 / 1.2.0.37）"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Output "版本号：$v"
+
+      # 拦住最常见的漂移方式：直接 git tag v1.2.1 推上去，忘了改源码版本字段。
+      # 后果是包自称 1.2.0、文件名 1.2.1、MSI ProductVersion 还是 1.2.0
+      #   → 用户装了新版但系统认为没升级，下次永远升不上去。
+      - name: 校验 tag 与源码版本一致
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: ./installer/bump.ps1 -Verify $env:GITHUB_REF_NAME
+
+  # 入口一：正式发布
+  release:
+    name: Release
+    needs: prepare
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/reusable-build.yml
+    with:
+      name: Release
+      version: ${{ needs.prepare.outputs.version }}
+      build_args: ${{ inputs.build_args }}
+      publish: true
+      prerelease: false
+    secrets: inherit
+
+  # 入口二：手动验证管线，只出 Actions 产物，不建 Release
+  dry-run:
+    name: DryRun
+    needs: prepare
+    if: github.event_name == 'workflow_dispatch' && !inputs.nightly
+    uses: ./.github/workflows/reusable-build.yml
+    with:
+      name: DryRun
+      version: ${{ needs.prepare.outputs.version }}
+      build_args: ${{ inputs.build_args }}
+      publish: false
+    secrets: inherit
+
+  # 入口三：nightly 滚动预发布（手动，或分支 push —— 取决于上面 branches 是否启用）
+  nightly:
+    name: Nightly
+    needs: prepare
+    if: |
+      (github.event_name == 'workflow_dispatch' && inputs.nightly) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/'))
+    uses: ./.github/workflows/reusable-build.yml
+    with:
+      name: Nightly
+      version: ${{ needs.prepare.outputs.version }}
+      build_args: ${{ inputs.build_args }}
+      publish: true
+      prerelease: true
+      rolling_tag: nightly
+    secrets: inherit

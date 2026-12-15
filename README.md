@@ -22,6 +22,7 @@
 | ------------ | ------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | ikuuu 签到   | `ikuuu_checkin.py`      | ikuuu 面板自动签到，需要抓取 Cookie  | [![Raw](<https://img.shields.io/badge/Raw-%E2%AC%87%EF%B8%8F%20%E6%9F%A5%E7%9C%8B-222?style=for-the-badge&logo=python>)](https://raw.githubusercontent.com/self-exiler/scripts-for-self-exiler/main/%E9%9D%92%E9%BE%99%E9%9D%A2%E6%9D%BF%E8%84%9A%E6%9C%AC/ikuuu_checkin.py)      |
 | 南+ 论坛签到 | `south_plus_checkin.py` | 南+论坛每日自动签到，需要抓取 Cookie | [![Raw](<https://img.shields.io/badge/Raw-%E2%AC%87%EF%B8%8F%20%E6%9F%A5%E7%9C%8B-222?style=for-the-badge&logo=python>)](https://raw.githubusercontent.com/self-exiler/scripts-for-self-exiler/main/%E9%9D%92%E9%BE%99%E9%9D%A2%E6%9D%BF%E8%84%9A%E6%9C%AC/south_plus_checkin.py) |
+| 贾维斯中转站 | `jarvisai_checkin.py`   | 贾维斯中转站每日签到                 | [![Raw](<https://img.shields.io/badge/Raw-%E2%AC%87%EF%B8%8F%20%E6%9F%A5%E7%9C%8B-222?style=for-the-badge&logo=python>)](https://raw.githubusercontent.com/self-exiler/scripts-for-self-exiler/main/%E9%9D%92%E9%BE%99%E9%9D%A2%E6%9D%BF%E8%84%9A%E6%9C%AC/jarvisai_checkin.py)   |
 
 ## Rust程序
 
@@ -31,6 +32,18 @@
 - 作用：一键解压 B 站 UP 主 Yuki_114514 发布的 MMD 视频资源（解压链路 `.lz4` → `.xz` → `.mp4`），纯 Rust 解码（`lz4_flex` + `lzma-rust2`），无 C 依赖
 - 界面：WinUI 3（微软官方 [`windows-reactor`](https://crates.io/crates/windows-reactor) 绑定），支持拖拽、多线程并行、进度与日志
 - 运行：进入目录后 `cargo run --release`；需安装 [Windows App SDK 运行时](https://learn.microsoft.com/windows/apps/windows-app-sdk/downloads)，详见 [rust/B站Yuki_114514资源解压工具/README.md](rust/B站Yuki_114514资源解压工具/README.md)
+
+## Powershell脚本
+
+### MusicBuddy下载工具
+
+- 腾讯推出的musicbuddy，生成歌曲后下载需要积分，做了个脚本抓取html元素。
+- 原理：MusicBuddy 分享页不是加密音频流，页面加载时走的是一个明文 JSON 接口，返回已签名的 CDN 直链。
+- `musicbuddy-dl.ps1`脚本使用方法：
+
+```
+.\musicbuddy-dl.ps1 -Url "https://www.musicbuddy.cn/pages/share/" -OutDir "D:\Music" -WithCover -WithLyric
+```
 
 ## AI 技能
 
